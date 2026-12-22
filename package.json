@@ -1,0 +1,11 @@
+{
+  "name": "zuvi",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Zuvi monorepo workspace",
+  "workspaces": [
+    "apps/*",
+    "services/*",
+    "packages/*"
+  ]
+}
