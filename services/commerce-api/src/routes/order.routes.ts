@@ -14,6 +14,7 @@ import {
   simulateAdvanceOrderStatus,
   trackOrder,
 } from "../services/tracking.service.js";
+import { constraintOptionsSchema } from "./assurance.routes.js";
 import { AppError } from "../utils/errors.js";
 
 const router = Router();
@@ -38,6 +39,7 @@ const orderStatusFilterSchema = z
 const createPreviewSchema = z
   .object({
     addressId: z.string().uuid("Invalid addressId format").optional(),
+    constraints: constraintOptionsSchema.optional(),
   })
   .strict();
 
@@ -48,6 +50,7 @@ const confirmOrderSchema = z
       .trim()
       .min(1, "confirmationId is required")
       .max(128, "confirmationId is too long"),
+    extraConfirmed: z.boolean().optional(),
   })
   .strict();
 
@@ -189,7 +192,9 @@ router.post("/confirm", async (req, res) => {
   }
 
   try {
-    const result = await confirmOrder(req.auth!.id, parsed.data.confirmationId);
+    const result = await confirmOrder(req.auth!.id, parsed.data.confirmationId, {
+      extraConfirmed: parsed.data.extraConfirmed,
+    });
 
     res.status(201).json({
       success: true,

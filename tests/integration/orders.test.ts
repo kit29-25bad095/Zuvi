@@ -525,8 +525,14 @@ async function main() {
         confirmationId: string;
         assuranceReport: Record<string, unknown>;
       };
-      assert.equal(prev.assuranceReport.overallStatus, "UNCERTAIN");
+      assert.equal(prev.assuranceReport.overallStatus, "PASS");
       assert.equal(prev.assuranceReport.hasUncertainAllergenMetadata, true);
+      assert.ok(
+        Array.isArray(prev.assuranceReport.warnings) &&
+          (prev.assuranceReport.warnings as Array<{ code: string }>).some(
+            (w) => w.code === "MISSING_ALLERGEN_METADATA",
+          ),
+      );
 
       await api("/api/profile", {
         method: "PATCH",

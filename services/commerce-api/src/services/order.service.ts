@@ -3,6 +3,7 @@ import {
   addresses,
   and,
   asc,
+  assurancePassports,
   cartItems,
   carts,
   count,
@@ -17,27 +18,40 @@ import {
   restaurants,
   sql,
 } from "@zuvi/database";
-import { AppError } from "../utils/errors.js";
 import {
+  HIGH_VALUE_THRESHOLD_INR,
+  calculateDeliveryFee,
+  calculateDistanceKm,
+  createConstraintLedger,
+  estimateDeliveryEta,
+  evaluateOrderAssurance,
+  generateOrderAssurancePassport,
   getAllergenMetadataStatus,
-  getDishById,
+  mergeConstraintLedger,
   type AllergenMetadataStatus,
-} from "./dish.service.js";
+  type AssuranceReport,
+  type ConstraintMergeInput,
+  type OrderAssurancePassport,
+} from "@zuvi/order-assurance";
+import { AppError } from "../utils/errors.js";
+import { getDishById } from "./dish.service.js";
 import {
   getActiveCart,
   getUserProfileForSafety,
-  validateDishForUserProfile,
   type CartRestaurantInfo,
 } from "./cart.service.js";
 
+// Re-export authoritative shared helpers from @zuvi/order-assurance
+export {
+  HIGH_VALUE_THRESHOLD_INR,
+  calculateDeliveryFee,
+  calculateDistanceKm,
+  estimateDeliveryEta,
+};
+
 export const PREVIEW_TTL_MS = 5 * 60 * 1000; // 5 minutes
-export const HIGH_VALUE_THRESHOLD_INR = 2000;
 const FREE_DELIVERY_THRESHOLD_INR = 500;
 const BASE_DELIVERY_FEE_INR = 30;
-const PER_KM_FEE_AFTER_3KM_INR = 5;
-const MAX_DELIVERY_FEE_INR = 80;
-const ESTIMATED_MINUTES_PER_KM = 4; // ~15 km/h urban average (estimate only)
-const MIN_TRAVEL_MINUTES = 8;
 
 export interface SnapshotItem {
   dishId: string;
@@ -62,7 +76,7 @@ export interface AddressSnapshot {
 }
 
 export interface CartSnapshotRecord {
-  version: 1;
+  version: 2;
   snapshotHash: string;
   cartId: string;
   restaurant: CartRestaurantInfo;
@@ -91,76 +105,15 @@ export interface CartSnapshotRecord {
     diet: "veg" | "jain" | "eggetarian" | "nonveg";
     allergens: string[];
     defaultBudget: number | null;
-  };
-}
-
-export interface AssuranceReportRecord {
-  version: 1;
-  overallStatus: "PASS" | "UNCERTAIN";
-  checks: {
-    restaurantAvailability: "PASS";
-    diet: "PASS";
-    allergens: "PASS" | "UNCERTAIN";
-    budget: "PASS";
-    address: "PASS";
-    eta: "ESTIMATED";
-  };
-  requiresExtraConfirmation: boolean;
-  highValueThreshold: number;
-  hasUncertainAllergenMetadata: boolean;
-  notes: string[];
-  evaluatedAt: string;
-}
-
-export function calculateDistanceKm(
-  lat1: number,
-  lng1: number,
-  lat2: number,
-  lng2: number,
-): number {
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const earthRadiusKm = 6371;
-  const dLat = toRad(lat2 - lat1);
-  const dLng = toRad(lng2 - lng1);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(lat1)) *
-      Math.cos(toRad(lat2)) *
-      Math.sin(dLng / 2) *
-      Math.sin(dLng / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return Number((earthRadiusKm * c).toFixed(2));
-}
-
-export function calculateDeliveryFee(
-  subtotal: number,
-  distanceKm: number,
-): number {
-  if (subtotal >= FREE_DELIVERY_THRESHOLD_INR) {
-    return 0;
-  }
-  const extraKm = Math.max(0, Math.ceil(distanceKm - 3));
-  return Math.min(
-    MAX_DELIVERY_FEE_INR,
-    BASE_DELIVERY_FEE_INR + extraKm * PER_KM_FEE_AFTER_3KM_INR,
-  );
-}
-
-export function estimateDeliveryEta(
-  maxPrepMinutes: number,
-  distanceKm: number,
-) {
-  const estimatedTravelMinutes = Math.max(
-    MIN_TRAVEL_MINUTES,
-    Math.ceil(distanceKm * ESTIMATED_MINUTES_PER_KM),
-  );
-  return {
-    estimatedMinutes: maxPrepMinutes + estimatedTravelMinutes,
-    maxPrepMinutes,
-    estimatedTravelMinutes,
-    distanceKm,
-    isEstimate: true as const,
-    note: "Estimated delivery time based on preparation time and straight-line distance; actual delivery time may vary.",
+    jainRequired: boolean;
+    maxDeliveryMinutes: number | null;
+    preferredCuisines: string[];
+    cuisinePriority: "hard" | "soft";
+    spicePreference: {
+      min?: number;
+      max?: number;
+      priority: "hard" | "soft";
+    } | null;
   };
 }
 
@@ -222,17 +175,57 @@ function isPreviewExpired(expiresAt: Date | string): boolean {
   return new Date(expiresAt).getTime() <= Date.now();
 }
 
+function mapAssuranceFailureToError(report: AssuranceReport): AppError {
+  const allFindings = [
+    ...report.cartFindings,
+    ...report.dishFindings,
+  ];
+  const primaryBlock = allFindings.find((f) => f.severity === "BLOCK");
+  if (primaryBlock) {
+    const statusCode =
+      primaryBlock.code === "RESTAURANT_CLOSED" ||
+      primaryBlock.code === "DISH_UNAVAILABLE" ||
+      primaryBlock.code === "RESTAURANT_MISMATCH"
+        ? 409
+        : 422;
+    return new AppError(primaryBlock.code, statusCode, primaryBlock.message);
+  }
+
+  const primaryUncertain = allFindings.find((f) => f.severity === "UNCERTAIN");
+  if (primaryUncertain) {
+    return new AppError(
+      primaryUncertain.code,
+      422,
+      primaryUncertain.message,
+    );
+  }
+
+  return new AppError(
+    "ASSURANCE_FAILED",
+    422,
+    "Order did not pass assurance verification.",
+  );
+}
+
 function formatPreviewResponse(row: typeof orderPreviews.$inferSelect) {
   const expired = row.status === "pending" && isPreviewExpired(row.expiresAt);
   const effectiveStatus = expired ? "expired" : row.status;
-  const canConfirm = effectiveStatus === "pending";
+  const assurance = row.assuranceReport as {
+    overallStatus?: string;
+    passportId?: string;
+    requiresExtraConfirmation?: boolean;
+  };
+  const canConfirm =
+    effectiveStatus === "pending" && assurance.overallStatus === "PASS";
 
   return {
     id: row.id,
     cartId: row.cartId,
     confirmationId: row.confirmationId,
+    passportId: assurance.passportId ?? null,
     status: effectiveStatus,
     canConfirm,
+    requiresExtraConfirmation: Boolean(assurance.requiresExtraConfirmation),
     expiresAt: row.expiresAt,
     confirmedAt: row.confirmedAt,
     createdAt: row.createdAt,
@@ -243,11 +236,16 @@ function formatPreviewResponse(row: typeof orderPreviews.$inferSelect) {
 
 export async function createOrderPreview(
   userId: string,
-  input: { addressId?: string },
+  input: { addressId?: string; constraints?: ConstraintMergeInput },
 ) {
   // 1. Load active cart
   const cart = await getActiveCart(userId);
-  if (!cart.cartId || cart.status !== "active" || cart.items.length === 0 || !cart.restaurant) {
+  if (
+    !cart.cartId ||
+    cart.status !== "active" ||
+    cart.items.length === 0 ||
+    !cart.restaurant
+  ) {
     throw new AppError(
       "CART_EMPTY",
       400,
@@ -258,101 +256,148 @@ export async function createOrderPreview(
   // 2. Load delivery address (owned by authenticated user)
   const address = await resolveDeliveryAddress(userId, input.addressId);
 
-  // 3. Load authoritative user profile constraints
+  // 3. Load authoritative user profile & build Constraint Ledger
   const profile = await getUserProfileForSafety(userId);
-
-  // 4. Re-fetch authoritative dishes & validate restaurant/dish availability & constraints
-  const snapshotItems: SnapshotItem[] = [];
-  let subtotal = 0;
-  let itemCount = 0;
-  let maxPrepMinutes = 0;
-  let hasUncertainAllergenMetadata = false;
-  let restaurantForSnapshot: CartRestaurantInfo | null = null;
-
-  for (const cartItem of cart.items) {
-    const dish = await getDishById(cartItem.dishId);
-    if (!dish) {
-      throw new AppError(
-        "DISH_UNAVAILABLE",
-        409,
-        `Dish '${cartItem.dishId}' is no longer available.`,
-      );
-    }
-
-    if (!dish.restaurant.isOpen) {
-      throw new AppError(
-        "RESTAURANT_CLOSED",
-        409,
-        `Restaurant '${dish.restaurant.name}' (${dish.restaurant.id}) is currently closed and cannot accept orders.`,
-      );
-    }
-
-    validateDishForUserProfile(dish, profile);
-
-    if (!restaurantForSnapshot) {
-      restaurantForSnapshot = {
-        id: dish.restaurant.id,
-        name: dish.restaurant.name,
-        city: dish.restaurant.city,
-        cuisine: dish.restaurant.cuisine,
-        rating: dish.restaurant.rating,
-        openHours: dish.restaurant.openHours,
-        isOpen: dish.restaurant.isOpen,
-        priceBand: dish.restaurant.priceBand,
-        lat: dish.restaurant.lat,
-        lng: dish.restaurant.lng,
-      };
-    }
-
-    const allergenMetadataStatus = getAllergenMetadataStatus(dish.allergens);
-    const lineTotal = dish.price * cartItem.quantity;
-
-    subtotal += lineTotal;
-    itemCount += cartItem.quantity;
-    if (dish.prepMinutes > maxPrepMinutes) {
-      maxPrepMinutes = dish.prepMinutes;
-    }
-    if (allergenMetadataStatus === "MISSING") {
-      hasUncertainAllergenMetadata = true;
-    }
-
-    snapshotItems.push({
-      dishId: dish.id,
-      dishName: dish.name,
-      vegType: dish.vegType,
-      jainFriendly: dish.jainFriendly,
-      allergens: dish.allergens,
-      allergenMetadataStatus,
-      prepMinutes: dish.prepMinutes,
-      unitPrice: dish.price,
-      quantity: cartItem.quantity,
-      lineTotal,
+  let ledger = createConstraintLedger({
+    userId,
+    diet: profile.diet,
+    declaredAllergens: profile.allergens,
+    jainRequired: profile.diet === "jain",
+    maxBudget: profile.defaultBudget,
+    source: "profile",
+  });
+  if (input.constraints) {
+    ledger = mergeConstraintLedger(ledger, {
+      ...input.constraints,
+      source: input.constraints.source ?? "conversation",
     });
   }
 
-  if (!restaurantForSnapshot) {
-    throw new AppError("CART_EMPTY", 400, "No valid items found in cart.");
-  }
-
-  // 5. Compute deterministic delivery fee, total, and estimated ETA
-  const distanceKm = calculateDistanceKm(
-    restaurantForSnapshot.lat,
-    restaurantForSnapshot.lng,
-    address.latitude,
-    address.longitude,
+  // 4. Re-fetch authoritative dishes & restaurant (incl. untrusted description strictly for catalogue validator)
+  const dishRows = await Promise.all(
+    cart.items.map(async (ci) => ({
+      quantity: ci.quantity,
+      dishId: ci.dishId,
+      dish: await getDishById(ci.dishId),
+    })),
   );
-  const deliveryFee = calculateDeliveryFee(subtotal, distanceKm);
-  const total = subtotal + deliveryFee;
-  const eta = estimateDeliveryEta(maxPrepMinutes, distanceKm);
 
-  // 6. Enforce user budget constraint deterministically
-  if (profile.defaultBudget !== null && total > profile.defaultBudget) {
+  const [restRow] = await db
+    .select({
+      id: restaurants.id,
+      name: restaurants.name,
+      city: restaurants.city,
+      cuisine: restaurants.cuisine,
+      description: restaurants.description,
+      rating: restaurants.rating,
+      openHours: restaurants.openHours,
+      isOpen: restaurants.isOpen,
+      priceBand: restaurants.priceBand,
+      lat: restaurants.lat,
+      lng: restaurants.lng,
+    })
+    .from(restaurants)
+    .where(eq(restaurants.id, cart.restaurant.id))
+    .limit(1);
+
+  const missingDish = dishRows.find((r) => !r.dish);
+  if (missingDish) {
     throw new AppError(
-      "BUDGET_EXCEEDED",
-      422,
-      `Order total (₹${total}) exceeds your saved budget of ₹${profile.defaultBudget}. Update your cart or budget before ordering.`,
+      "DISH_UNAVAILABLE",
+      409,
+      `Dish '${missingDish.dishId}' is no longer available.`,
     );
   }
+
+  const evalInput = {
+    userId,
+    cartId: cart.cartId,
+    restaurant: restRow ?? null,
+    selectedRestaurantId: cart.restaurant.id,
+    items: dishRows.map((r) => ({
+      dishId: r.dishId,
+      quantity: r.quantity,
+      dish: r.dish
+        ? {
+            id: r.dish.id,
+            restaurantId: r.dish.restaurantId,
+            name: r.dish.name,
+            vegType: r.dish.vegType,
+            jainFriendly: r.dish.jainFriendly,
+            spiceLevel: r.dish.spiceLevel,
+            allergens: r.dish.allergens,
+            price: r.dish.price,
+            prepMinutes: r.dish.prepMinutes,
+            rating: r.dish.rating,
+            exists: true,
+            isAvailable: true,
+          }
+        : null,
+    })),
+    address,
+    ledger,
+  };
+
+  // 5. Execute all 6 independent OAE validators & generate Order Assurance Passport
+  const previewId = randomUUID();
+  const report = evaluateOrderAssurance(evalInput);
+  const passport: OrderAssurancePassport = generateOrderAssurancePassport(
+    { ...evalInput, orderPreviewId: report.overallStatus === "PASS" ? previewId : null },
+    report,
+  );
+
+  // Persist passport for auditability even if BLOCK / UNCERTAIN.
+  if (report.overallStatus !== "PASS") {
+    await db.insert(assurancePassports).values({
+      id: passport.passportId,
+      userId,
+      cartId: cart.cartId,
+      orderPreviewId: null,
+      overallStatus: passport.overallStatus,
+      validityStatus: "active",
+      engineVersion: passport.engineVersion,
+      snapshotHash: passport.snapshotHash,
+      passport: passport as unknown as Record<string, unknown>,
+    });
+
+    throw mapAssuranceFailureToError(report);
+  }
+
+  // 6. Build immutable preview snapshot from authoritative DB values
+  const snapshotItems: SnapshotItem[] = dishRows.map((r) => {
+    const d = r.dish!;
+    return {
+      dishId: d.id,
+      dishName: d.name,
+      vegType: d.vegType,
+      jainFriendly: d.jainFriendly,
+      allergens: d.allergens,
+      allergenMetadataStatus: getAllergenMetadataStatus(d.allergens),
+      prepMinutes: d.prepMinutes,
+      unitPrice: d.price,
+      quantity: r.quantity,
+      lineTotal: d.price * r.quantity,
+    };
+  });
+
+  const restaurantForSnapshot: CartRestaurantInfo = {
+    id: restRow!.id,
+    name: restRow!.name,
+    city: restRow!.city,
+    cuisine: restRow!.cuisine,
+    rating: restRow!.rating,
+    openHours: restRow!.openHours,
+    isOpen: restRow!.isOpen,
+    priceBand: restRow!.priceBand,
+    lat: restRow!.lat,
+    lng: restRow!.lng,
+  };
+
+  const distanceKm = report.pricing.distanceKm ?? 0;
+  const eta = estimateDeliveryEta(
+    report.eta.maxPrepMinutes ?? 0,
+    distanceKm,
+  );
 
   const snapshotHash = computeSnapshotHash({
     cartId: cart.cartId,
@@ -363,23 +408,23 @@ export async function createOrderPreview(
       quantity: i.quantity,
       unitPrice: i.unitPrice,
     })),
-    subtotal,
-    deliveryFee,
-    total,
+    subtotal: report.pricing.subtotal,
+    deliveryFee: report.pricing.deliveryFee,
+    total: report.pricing.total,
   });
 
   const cartSnapshot: CartSnapshotRecord = {
-    version: 1,
+    version: 2,
     snapshotHash,
     cartId: cart.cartId,
     restaurant: restaurantForSnapshot,
     address,
     items: snapshotItems,
     lineItemCount: snapshotItems.length,
-    itemCount,
-    subtotal,
-    deliveryFee,
-    total,
+    itemCount: snapshotItems.reduce((s, i) => s + i.quantity, 0),
+    subtotal: report.pricing.subtotal,
+    deliveryFee: report.pricing.deliveryFee,
+    total: report.pricing.total,
     currency: "INR",
     pricingRules: {
       freeDeliveryThreshold: FREE_DELIVERY_THRESHOLD_INR,
@@ -388,48 +433,32 @@ export async function createOrderPreview(
     },
     eta,
     constraints: {
-      diet: profile.diet,
-      allergens: profile.allergens,
-      defaultBudget: profile.defaultBudget,
+      diet: ledger.diet,
+      allergens: ledger.declaredAllergens,
+      defaultBudget: ledger.maxBudget,
+      jainRequired: ledger.jainRequired,
+      maxDeliveryMinutes: ledger.maxDeliveryMinutes,
+      preferredCuisines: ledger.preferredCuisines,
+      cuisinePriority: ledger.cuisinePriority,
+      spicePreference: ledger.spicePreference
+        ? {
+            ...(ledger.spicePreference.min !== undefined
+              ? { min: ledger.spicePreference.min }
+              : {}),
+            ...(ledger.spicePreference.max !== undefined
+              ? { max: ledger.spicePreference.max }
+              : {}),
+            priority: ledger.spicePreference.priority,
+          }
+        : null,
     },
-  };
-
-  const notes: string[] = [];
-  if (hasUncertainAllergenMetadata) {
-    notes.push(
-      "One or more items have missing allergen metadata (empty allergen array does NOT prove allergen-free status).",
-    );
-  }
-  const requiresExtraConfirmation = total > HIGH_VALUE_THRESHOLD_INR;
-  if (requiresExtraConfirmation) {
-    notes.push(
-      `Order total (₹${total}) exceeds ₹${HIGH_VALUE_THRESHOLD_INR}; additional confirmation is recommended.`,
-    );
-  }
-
-  const assuranceReport: AssuranceReportRecord = {
-    version: 1,
-    overallStatus: hasUncertainAllergenMetadata ? "UNCERTAIN" : "PASS",
-    checks: {
-      restaurantAvailability: "PASS",
-      diet: "PASS",
-      allergens: hasUncertainAllergenMetadata ? "UNCERTAIN" : "PASS",
-      budget: "PASS",
-      address: "PASS",
-      eta: "ESTIMATED",
-    },
-    requiresExtraConfirmation,
-    highValueThreshold: HIGH_VALUE_THRESHOLD_INR,
-    hasUncertainAllergenMetadata,
-    notes,
-    evaluatedAt: new Date().toISOString(),
   };
 
   const confirmationId = generateConfirmationId();
   const expiresAt = new Date(Date.now() + PREVIEW_TTL_MS);
 
-  // Invalidate any prior pending previews for this cart and insert the new immutable preview atomically.
-  const [, insertedRows] = await db.batch([
+  // Atomically invalidate prior pending previews/passports, insert new PASS preview & linked OAP.
+  const [, , insertedPreviews] = await db.batch([
     db
       .update(orderPreviews)
       .set({ status: "invalidated" })
@@ -441,20 +470,42 @@ export async function createOrderPreview(
         ),
       ),
     db
+      .update(assurancePassports)
+      .set({ validityStatus: "invalidated" })
+      .where(
+        and(
+          eq(assurancePassports.userId, userId),
+          eq(assurancePassports.cartId, cart.cartId),
+          eq(assurancePassports.validityStatus, "active"),
+        ),
+      ),
+    db
       .insert(orderPreviews)
       .values({
+        id: previewId,
         userId,
         cartId: cart.cartId,
         confirmationId,
         cartSnapshot: cartSnapshot as unknown as Record<string, unknown>,
-        assuranceReport: assuranceReport as unknown as Record<string, unknown>,
+        assuranceReport: passport as unknown as Record<string, unknown>,
         status: "pending",
         expiresAt,
       })
       .returning(),
+    db.insert(assurancePassports).values({
+      id: passport.passportId,
+      userId,
+      cartId: cart.cartId,
+      orderPreviewId: previewId,
+      overallStatus: passport.overallStatus,
+      validityStatus: "active",
+      engineVersion: passport.engineVersion,
+      snapshotHash: passport.snapshotHash,
+      passport: passport as unknown as Record<string, unknown>,
+    }),
   ]);
 
-  return formatPreviewResponse(insertedRows[0]);
+  return formatPreviewResponse(insertedPreviews[0]);
 }
 
 export async function getOrderPreviewById(userId: string, previewId: string) {
@@ -518,7 +569,11 @@ function throwForNonPendingStatus(status: string): never {
   }
 }
 
-export async function confirmOrder(userId: string, confirmationId: string) {
+export async function confirmOrder(
+  userId: string,
+  confirmationId: string,
+  options: { extraConfirmed?: boolean } = {},
+) {
   const trimmedConfirmationId = confirmationId.trim();
 
   // 1. Lookup preview bound to confirmationId and authenticated user
@@ -536,7 +591,6 @@ export async function confirmOrder(userId: string, confirmationId: string) {
     );
   }
 
-  // Strictly prevent cross-user confirmation without leaking preview existence details
   if (preview.userId !== userId) {
     throw new AppError(
       "ORDER_PREVIEW_NOT_FOUND",
@@ -566,6 +620,17 @@ export async function confirmOrder(userId: string, confirmationId: string) {
       "PREVIEW_INVALIDATED",
       409,
       "Order preview snapshot is invalid. Please create a new preview.",
+    );
+  }
+
+  // Stored preview must itself have passed OAE
+  const storedAssurance = preview.assuranceReport as { overallStatus?: string };
+  if (storedAssurance?.overallStatus && storedAssurance.overallStatus !== "PASS") {
+    await markPreviewStatusIfPending(preview.id, userId, "invalidated");
+    throw new AppError(
+      "ASSURANCE_FAILED",
+      422,
+      "Order preview did not pass Order Assurance verification and cannot be confirmed.",
     );
   }
 
@@ -622,14 +687,19 @@ export async function confirmOrder(userId: string, confirmationId: string) {
   }
 
   // 4. Re-verify delivery address ownership & existence
-  await resolveDeliveryAddress(userId, snapshot.address.id);
+  const currentAddress = await resolveDeliveryAddress(userId, snapshot.address.id);
 
-  // 5. Re-fetch authoritative profile & dishes, revalidate availability, prices & safety rules
+  // 5. Re-fetch authoritative profile, dishes & restaurant
   const profile = await getUserProfileForSafety(userId);
-  let recomputedSubtotal = 0;
+  const dishRows = await Promise.all(
+    snapshotItemsSorted.map(async (snapItem) => ({
+      snapItem,
+      dish: await getDishById(snapItem.dishId),
+    })),
+  );
 
-  for (const snapItem of snapshotItemsSorted) {
-    const dish = await getDishById(snapItem.dishId);
+  let recomputedSubtotal = 0;
+  for (const { snapItem, dish } of dishRows) {
     if (!dish) {
       await markPreviewStatusIfPending(preview.id, userId, "invalidated");
       throw new AppError(
@@ -638,7 +708,6 @@ export async function confirmOrder(userId: string, confirmationId: string) {
         `Dish '${snapItem.dishId}' is no longer available.`,
       );
     }
-
     if (!dish.restaurant.isOpen) {
       await markPreviewStatusIfPending(preview.id, userId, "invalidated");
       throw new AppError(
@@ -647,7 +716,6 @@ export async function confirmOrder(userId: string, confirmationId: string) {
         `Restaurant '${dish.restaurant.name}' (${dish.restaurant.id}) is now closed and cannot accept orders.`,
       );
     }
-
     if (dish.price !== snapItem.unitPrice) {
       await markPreviewStatusIfPending(preview.id, userId, "invalidated");
       throw new AppError(
@@ -656,14 +724,6 @@ export async function confirmOrder(userId: string, confirmationId: string) {
         `Price for '${dish.name}' (${dish.id}) changed from ₹${snapItem.unitPrice} to ₹${dish.price}. Please preview again.`,
       );
     }
-
-    try {
-      validateDishForUserProfile(dish, profile);
-    } catch (error) {
-      await markPreviewStatusIfPending(preview.id, userId, "invalidated");
-      throw error;
-    }
-
     recomputedSubtotal += dish.price * snapItem.quantity;
   }
 
@@ -686,13 +746,70 @@ export async function confirmOrder(userId: string, confirmationId: string) {
     );
   }
 
-  if (profile.defaultBudget !== null && expectedTotal > profile.defaultBudget) {
+  // 6. Re-run FULL Order Assurance Engine against live DB & current profile constraints
+  const [restRow] = await db
+    .select({
+      id: restaurants.id,
+      name: restaurants.name,
+      city: restaurants.city,
+      cuisine: restaurants.cuisine,
+      description: restaurants.description,
+      rating: restaurants.rating,
+      openHours: restaurants.openHours,
+      isOpen: restaurants.isOpen,
+      priceBand: restaurants.priceBand,
+      lat: restaurants.lat,
+      lng: restaurants.lng,
+    })
+    .from(restaurants)
+    .where(eq(restaurants.id, snapshot.restaurant.id))
+    .limit(1);
+
+  const ledger = createConstraintLedger({
+    userId,
+    diet: profile.diet,
+    declaredAllergens: profile.allergens,
+    jainRequired: profile.diet === "jain" || Boolean(snapshot.constraints.jainRequired),
+    maxBudget: profile.defaultBudget,
+    maxDeliveryMinutes: snapshot.constraints.maxDeliveryMinutes ?? null,
+    preferredCuisines: snapshot.constraints.preferredCuisines ?? [],
+    cuisinePriority: snapshot.constraints.cuisinePriority ?? "soft",
+    spicePreference: snapshot.constraints.spicePreference ?? null,
+    source: "profile",
+  });
+
+  const liveReport = evaluateOrderAssurance({
+    userId,
+    cartId: activeCart.id,
+    restaurant: restRow ?? null,
+    selectedRestaurantId: snapshot.restaurant.id,
+    items: dishRows.map(({ snapItem, dish }) => ({
+      dishId: snapItem.dishId,
+      quantity: snapItem.quantity,
+      dish: dish
+        ? {
+            id: dish.id,
+            restaurantId: dish.restaurantId,
+            name: dish.name,
+            vegType: dish.vegType,
+            jainFriendly: dish.jainFriendly,
+            spiceLevel: dish.spiceLevel,
+            allergens: dish.allergens,
+            price: dish.price,
+            prepMinutes: dish.prepMinutes,
+            rating: dish.rating,
+            exists: true,
+            isAvailable: true,
+          }
+        : null,
+    })),
+    address: currentAddress,
+    ledger,
+  });
+
+  if (liveReport.overallStatus !== "PASS") {
     await markPreviewStatusIfPending(preview.id, userId, "invalidated");
-    throw new AppError(
-      "BUDGET_EXCEEDED",
-      422,
-      `Order total (₹${expectedTotal}) exceeds your current budget of ₹${profile.defaultBudget}.`,
-    );
+    throw mapAssuranceFailureToError(liveReport);
   }
 
   // Verify snapshot hash integrity
@@ -719,9 +836,17 @@ export async function confirmOrder(userId: string, confirmationId: string) {
     );
   }
 
-  // 6. ATOMIC SINGLE-USE CONFIRMATION CLAIM
-  // PostgreSQL executes this single UPDATE under a row-level lock.
-  // Under concurrent duplicate requests, EXACTLY ONE request receives a row back.
+  // 7. Enforce HIGH-VALUE ORDER (> ₹2,000) extra explicit confirmation on backend
+  // Do NOT consume or invalidate the preview so the user can re-confirm with extraConfirmed: true.
+  if (liveReport.requiresExtraConfirmation && options.extraConfirmed !== true) {
+    throw new AppError(
+      "EXTRA_CONFIRMATION_REQUIRED",
+      422,
+      `Order total (₹${expectedTotal}) exceeds ₹${HIGH_VALUE_THRESHOLD_INR}. Explicit extra confirmation (extraConfirmed: true) is required before placing this order.`,
+    );
+  }
+
+  // 8. ATOMIC SINGLE-USE CONFIRMATION CLAIM
   const now = new Date();
   const claimed = await db
     .update(orderPreviews)
@@ -760,7 +885,7 @@ export async function confirmOrder(userId: string, confirmationId: string) {
     throwForNonPendingStatus(latest.status);
   }
 
-  // 7. Create order, order_items, and transition cart to checked_out atomically via Neon HTTP batch transaction.
+  // 9. Create order, order_items, and mark cart checked_out atomically via Neon batch transaction.
   const orderId = randomUUID();
   const orderItemValues = snapshotItemsSorted.map((item) => ({
     orderId,
@@ -797,14 +922,11 @@ export async function confirmOrder(userId: string, confirmationId: string) {
         ),
     ]);
   } catch (error) {
-    // Compensate preview status so a failed write does not leave an orphaned consumed preview.
     await db
       .update(orderPreviews)
       .set({ status: "invalidated" })
       .where(eq(orderPreviews.id, preview.id))
-      .catch(() => {
-        // Best effort compensation.
-      });
+      .catch(() => {});
     throw error;
   }
 

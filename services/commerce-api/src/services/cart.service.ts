@@ -1,6 +1,7 @@
 import {
   and,
   asc,
+  assurancePassports,
   cartItems,
   carts,
   db,
@@ -12,11 +13,15 @@ import {
   sql,
   userProfiles,
 } from "@zuvi/database";
+import {
+  checkSingleDishAllergens,
+  checkSingleDishDiet,
+  getAllergenMetadataStatus,
+  type AllergenMetadataStatus,
+} from "@zuvi/order-assurance";
 import { AppError } from "../utils/errors.js";
 import {
-  getAllergenMetadataStatus,
   getDishById,
-  type AllergenMetadataStatus,
   type DishWithRestaurant,
 } from "./dish.service.js";
 
@@ -84,73 +89,38 @@ export interface UserProfileSafety {
   defaultBudget: number | null;
 }
 
-function normalizeAllergenList(allergens: string[]): string[] {
-  return [...new Set(allergens.map((item) => item.trim().toLowerCase()).filter(Boolean))];
-}
-
 export function validateDishForUserProfile(
   dish: DishWithRestaurant,
   profile: UserProfileSafety,
 ): void {
-  // 1. Definite diet violations (BLOCK)
-  switch (profile.diet) {
-    case "veg":
-      if (dish.vegType !== "veg") {
-        throw new AppError(
-          "DIET_RESTRICTION",
-          422,
-          `Dish '${dish.name}' (${dish.id}) is '${dish.vegType}' and does not match your vegetarian diet preference.`,
-        );
-      }
-      break;
-    case "jain":
-      if (dish.vegType !== "veg" || !dish.jainFriendly) {
-        throw new AppError(
-          "DIET_RESTRICTION",
-          422,
-          `Dish '${dish.name}' (${dish.id}) is not verified as Jain-friendly vegetarian.`,
-        );
-      }
-      break;
-    case "eggetarian":
-      if (dish.vegType === "nonveg") {
-        throw new AppError(
-          "DIET_RESTRICTION",
-          422,
-          `Dish '${dish.name}' (${dish.id}) is non-vegetarian and does not match your eggetarian diet preference.`,
-        );
-      }
-      break;
-    case "nonveg":
-      break;
-  }
-
-  // 2. Allergen safety checks
-  const userAllergens = normalizeAllergenList(profile.allergens);
-  if (userAllergens.length === 0) {
-    return;
-  }
-
-  const dishAllergens = normalizeAllergenList(dish.allergens);
-  const matchedAllergens = dishAllergens.filter((allergen) =>
-    userAllergens.includes(allergen),
+  // 1. Reuse authoritative diet validator from @zuvi/order-assurance (no duplicated rules).
+  const dietResult = checkSingleDishDiet(
+    dish,
+    profile.diet,
+    profile.diet === "jain",
   );
-
-  // Definite allergen violation (BLOCK)
-  if (matchedAllergens.length > 0) {
+  if (dietResult.status !== "PASS") {
     throw new AppError(
-      "ALLERGEN_RESTRICTION",
+      dietResult.code ?? "DIET_RESTRICTION",
       422,
-      `Dish '${dish.name}' (${dish.id}) contains restricted allergen(s): ${matchedAllergens.join(", ")}.`,
+      dietResult.reason,
     );
   }
 
-  // Empty allergen array does NOT prove the dish is allergen-free (UNCERTAIN)
-  if (dishAllergens.length === 0) {
+  // 2. Reuse authoritative allergen validator from @zuvi/order-assurance.
+  const allergenResult = checkSingleDishAllergens(dish, profile.allergens);
+  if (allergenResult.status === "BLOCK") {
     throw new AppError(
-      "UNCERTAIN_ALLERGEN_METADATA",
+      allergenResult.code ?? "ALLERGEN_RESTRICTION",
       422,
-      `Dish '${dish.name}' (${dish.id}) has missing allergen metadata and cannot be verified safe for your allergen restrictions.`,
+      allergenResult.reason,
+    );
+  }
+  if (allergenResult.status === "UNCERTAIN") {
+    throw new AppError(
+      allergenResult.code ?? "UNCERTAIN_ALLERGEN_METADATA",
+      422,
+      allergenResult.reason,
     );
   }
 }
@@ -237,6 +207,19 @@ function buildInvalidatePreviewsQuery(userId: string, cartId: string) {
         eq(orderPreviews.userId, userId),
         eq(orderPreviews.cartId, cartId),
         inArray(orderPreviews.status, ["pending", "confirmed"]),
+      ),
+    );
+}
+
+function buildInvalidatePassportsQuery(userId: string, cartId: string) {
+  return db
+    .update(assurancePassports)
+    .set({ validityStatus: "invalidated" })
+    .where(
+      and(
+        eq(assurancePassports.userId, userId),
+        eq(assurancePassports.cartId, cartId),
+        eq(assurancePassports.validityStatus, "active"),
       ),
     );
 }
@@ -459,6 +442,7 @@ export async function addItemToCart(
       .set({ updatedAt: now })
       .where(eq(carts.id, cart.id)),
     buildInvalidatePreviewsQuery(userId, cart.id),
+    buildInvalidatePassportsQuery(userId, cart.id),
   ]);
 
   const updatedCart = await getActiveCart(userId);
@@ -530,6 +514,7 @@ export async function updateCartItemQuantity(
       .set({ updatedAt: now })
       .where(eq(carts.id, existing.cartId)),
     buildInvalidatePreviewsQuery(userId, existing.cartId),
+    buildInvalidatePassportsQuery(userId, existing.cartId),
   ]);
 
   const updatedCart = await getActiveCart(userId);
@@ -585,6 +570,7 @@ export async function removeCartItem(
       .set({ updatedAt: now })
       .where(eq(carts.id, existing.cartId)),
     buildInvalidatePreviewsQuery(userId, existing.cartId),
+    buildInvalidatePassportsQuery(userId, existing.cartId),
   ]);
 
   const updatedCart = await getActiveCart(userId);
@@ -613,6 +599,7 @@ export async function clearActiveCart(
       .set({ updatedAt: now })
       .where(eq(carts.id, activeCart.id)),
     buildInvalidatePreviewsQuery(userId, activeCart.id),
+    buildInvalidatePassportsQuery(userId, activeCart.id),
   ]);
 
   return {

@@ -10,6 +10,7 @@ import profileRoutes from "./routes/profile.routes.js";
 import addressRoutes from "./routes/address.routes.js";
 import cartRoutes from "./routes/cart.routes.js";
 import orderRoutes from "./routes/order.routes.js";
+import assuranceRoutes from "./routes/assurance.routes.js";
 
 const app = express();
 const PORT = Number(process.env.PORT) || 4000;
@@ -35,6 +36,7 @@ app.use("/api/profile", profileRoutes);
 app.use("/api/addresses", addressRoutes);
 app.use("/api/cart", cartRoutes);
 app.use("/api/orders", orderRoutes);
+app.use("/api/assurance", assuranceRoutes);
 
 // Restaurant & menu routes
 app.use("/api/restaurants", menuRoutes);

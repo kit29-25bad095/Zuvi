@@ -8,3 +8,4 @@ export * from "./cart-items.js";
 export * from "./orders.js";
 export * from "./order-items.js";
 export * from "./order-previews.js";
+export * from "./assurance-passports.js";

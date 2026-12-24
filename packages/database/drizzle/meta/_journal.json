@@ -15,6 +15,13 @@
       "when": 1798015916331,
       "tag": "0001_useful_risque",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798092994151,
+      "tag": "0002_amazing_stellaris",
+      "breakpoints": true
     }
   ]
 }
