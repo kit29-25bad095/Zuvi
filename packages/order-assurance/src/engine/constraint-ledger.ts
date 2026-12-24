@@ -27,6 +27,7 @@ function normalizeStringList(values: string[] | undefined): string[] {
 
 export interface CreateLedgerInput {
   userId: string;
+  ledgerVersion?: number;
   diet: DietType;
   declaredAllergens?: string[];
   jainRequired?: boolean;
@@ -40,12 +41,18 @@ export interface CreateLedgerInput {
     priority?: "hard" | "soft";
   } | null;
   explicitRestrictions?: Array<{
+    id?: string;
     type: ExplicitRestriction["type"];
     value: string;
     priority?: "hard" | "soft";
+    source?: ConstraintSource;
+    createdAt?: string;
   }>;
+  conflicts?: ConstraintConflict[];
   source?: ConstraintSource;
   now?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export function createConstraintLedger(
@@ -56,6 +63,7 @@ export function createConstraintLedger(
 
   return {
     version: 1,
+    ledgerVersion: input.ledgerVersion ?? 1,
     userId: input.userId,
     diet: input.diet,
     dietSource: source,
@@ -90,16 +98,16 @@ export function createConstraintLedger(
         }
       : null,
     explicitRestrictions: (input.explicitRestrictions ?? []).map((r) => ({
-      id: `rst_${randomUUID().slice(0, 8)}`,
+      id: r.id ?? `rst_${randomUUID().slice(0, 8)}`,
       type: r.type,
       value: r.value.trim(),
       priority: r.priority ?? "hard",
-      source,
-      createdAt: now,
+      source: r.source ?? source,
+      createdAt: r.createdAt ?? now,
     })),
-    conflicts: [],
-    createdAt: now,
-    updatedAt: now,
+    conflicts: input.conflicts ? [...input.conflicts] : [],
+    createdAt: input.createdAt ?? now,
+    updatedAt: input.updatedAt ?? now,
   };
 }
 
@@ -264,8 +272,8 @@ export function mergeConstraintLedger(
     }
   }
 
-  // 8. Explicit restrictions (append unique entries, never drop earlier ones)
-  const nextRestrictions: ExplicitRestriction[] = [...existing.explicitRestrictions];
+  // 8. Explicit restrictions (append unique entries; removing hard restriction requires explicitSafetyOverride)
+  let nextRestrictions: ExplicitRestriction[] = [...existing.explicitRestrictions];
   if (update.addRestrictions && update.addRestrictions.length > 0) {
     for (const r of update.addRestrictions) {
       const normalizedVal = r.value.trim();
@@ -288,8 +296,29 @@ export function mergeConstraintLedger(
     }
   }
 
+  if (update.removeRestrictionIds && update.removeRestrictionIds.length > 0) {
+    const removeSet = new Set(update.removeRestrictionIds);
+    nextRestrictions = nextRestrictions.filter((r) => {
+      if (!removeSet.has(r.id)) return true;
+      if (r.priority === "hard" && !allowRelax) {
+        conflicts.push({
+          field: "explicitRestrictions",
+          existingValue: r,
+          requestedValue: `remove:${r.id}`,
+          reason: `Refused to remove hard restriction '${r.value}' (${r.id}) without explicit safety override.`,
+          resolution: "KEPT_EXISTING_SAFETY_CONSTRAINT",
+        });
+        return true;
+      }
+      return false;
+    });
+  }
+
+  const finalConflicts = update.clearConflicts === true ? [] : conflicts;
+
   return {
     version: 1,
+    ledgerVersion: existing.ledgerVersion ?? 1,
     userId: existing.userId,
     diet: nextDiet,
     dietSource: nextDietSource,
@@ -304,7 +333,7 @@ export function mergeConstraintLedger(
     cuisinePriority: nextCuisinePriority,
     spicePreference: nextSpice,
     explicitRestrictions: nextRestrictions,
-    conflicts,
+    conflicts: finalConflicts,
     createdAt: existing.createdAt,
     updatedAt: now,
   };

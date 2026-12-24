@@ -132,6 +132,7 @@ export interface AssuranceReport {
   highValueThreshold: number;
   hasUncertainAllergenMetadata: boolean;
   constraintSummary: {
+    ledgerVersion: number;
     diet: string;
     jainRequired: boolean;
     declaredAllergens: string[];

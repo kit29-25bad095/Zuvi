@@ -15,6 +15,7 @@ export function computeAssuranceSnapshotHash(payload: {
   addressId: string | null;
   items: Array<{ dishId: string; quantity: number; unitPrice: number }>;
   total: number;
+  ledgerVersion: number;
   diet: string;
   jainRequired: boolean;
   declaredAllergens: string[];
@@ -64,6 +65,7 @@ export function generateOrderAssurancePassport(
       unitPrice: i.unitPrice,
     })),
     total: report.pricing.total,
+    ledgerVersion: input.ledger.ledgerVersion ?? 1,
     diet: input.ledger.diet,
     jainRequired: input.ledger.jainRequired,
     declaredAllergens: input.ledger.declaredAllergens,

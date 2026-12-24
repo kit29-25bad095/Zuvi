@@ -12,7 +12,6 @@ import {
   restaurants,
 } from "@zuvi/database";
 import {
-  createConstraintLedger,
   evaluateOrderAssurance,
   generateOrderAssurancePassport,
   mergeConstraintLedger,
@@ -25,7 +24,7 @@ import {
   type RestaurantCandidate,
 } from "@zuvi/order-assurance";
 import { AppError } from "../utils/errors.js";
-import { getUserProfileForSafety } from "./cart.service.js";
+import { getOrCreatePersistentLedger } from "./constraint-ledger.service.js";
 
 export interface EvaluateAssuranceOptions {
   addressId?: string;
@@ -53,16 +52,7 @@ export async function buildEvaluationInputForUser(
   ledger: ConstraintLedger;
   cartId: string | null;
 }> {
-  const profile = await getUserProfileForSafety(userId);
-
-  let ledger = createConstraintLedger({
-    userId,
-    diet: profile.diet,
-    declaredAllergens: profile.allergens,
-    jainRequired: profile.diet === "jain",
-    maxBudget: profile.defaultBudget,
-    source: "profile",
-  });
+  let ledger = await getOrCreatePersistentLedger(userId);
 
   if (options.constraints) {
     ledger = mergeConstraintLedger(ledger, {

@@ -22,7 +22,6 @@ import {
   HIGH_VALUE_THRESHOLD_INR,
   calculateDeliveryFee,
   calculateDistanceKm,
-  createConstraintLedger,
   estimateDeliveryEta,
   evaluateOrderAssurance,
   generateOrderAssurancePassport,
@@ -37,9 +36,9 @@ import { AppError } from "../utils/errors.js";
 import { getDishById } from "./dish.service.js";
 import {
   getActiveCart,
-  getUserProfileForSafety,
   type CartRestaurantInfo,
 } from "./cart.service.js";
+import { getOrCreatePersistentLedger } from "./constraint-ledger.service.js";
 
 // Re-export authoritative shared helpers from @zuvi/order-assurance
 export {
@@ -102,6 +101,7 @@ export interface CartSnapshotRecord {
     note: string;
   };
   constraints: {
+    ledgerVersion: number;
     diet: "veg" | "jain" | "eggetarian" | "nonveg";
     allergens: string[];
     defaultBudget: number | null;
@@ -256,16 +256,8 @@ export async function createOrderPreview(
   // 2. Load delivery address (owned by authenticated user)
   const address = await resolveDeliveryAddress(userId, input.addressId);
 
-  // 3. Load authoritative user profile & build Constraint Ledger
-  const profile = await getUserProfileForSafety(userId);
-  let ledger = createConstraintLedger({
-    userId,
-    diet: profile.diet,
-    declaredAllergens: profile.allergens,
-    jainRequired: profile.diet === "jain",
-    maxBudget: profile.defaultBudget,
-    source: "profile",
-  });
+  // 3. Load authoritative persisted Constraint Ledger (composed with live user_profiles)
+  let ledger = await getOrCreatePersistentLedger(userId);
   if (input.constraints) {
     ledger = mergeConstraintLedger(ledger, {
       ...input.constraints,
@@ -433,6 +425,7 @@ export async function createOrderPreview(
     },
     eta,
     constraints: {
+      ledgerVersion: ledger.ledgerVersion ?? 1,
       diet: ledger.diet,
       allergens: ledger.declaredAllergens,
       defaultBudget: ledger.maxBudget,
@@ -689,8 +682,21 @@ export async function confirmOrder(
   // 4. Re-verify delivery address ownership & existence
   const currentAddress = await resolveDeliveryAddress(userId, snapshot.address.id);
 
-  // 5. Re-fetch authoritative profile, dishes & restaurant
-  const profile = await getUserProfileForSafety(userId);
+  // 5. Re-fetch authoritative persisted ledger (includes live user_profiles), dishes & restaurant
+  const liveLedger = await getOrCreatePersistentLedger(userId);
+
+  if (
+    typeof snapshot.constraints.ledgerVersion === "number" &&
+    (liveLedger.ledgerVersion ?? 1) !== snapshot.constraints.ledgerVersion
+  ) {
+    await markPreviewStatusIfPending(preview.id, userId, "invalidated");
+    throw new AppError(
+      "CONSTRAINTS_CHANGED",
+      409,
+      `Your constraint ledger changed (preview v${snapshot.constraints.ledgerVersion} vs current v${liveLedger.ledgerVersion ?? 1}). Please create a new order preview.`,
+    );
+  }
+
   const dishRows = await Promise.all(
     snapshotItemsSorted.map(async (snapItem) => ({
       snapItem,
@@ -765,19 +771,6 @@ export async function confirmOrder(
     .where(eq(restaurants.id, snapshot.restaurant.id))
     .limit(1);
 
-  const ledger = createConstraintLedger({
-    userId,
-    diet: profile.diet,
-    declaredAllergens: profile.allergens,
-    jainRequired: profile.diet === "jain" || Boolean(snapshot.constraints.jainRequired),
-    maxBudget: profile.defaultBudget,
-    maxDeliveryMinutes: snapshot.constraints.maxDeliveryMinutes ?? null,
-    preferredCuisines: snapshot.constraints.preferredCuisines ?? [],
-    cuisinePriority: snapshot.constraints.cuisinePriority ?? "soft",
-    spicePreference: snapshot.constraints.spicePreference ?? null,
-    source: "profile",
-  });
-
   const liveReport = evaluateOrderAssurance({
     userId,
     cartId: activeCart.id,
@@ -804,7 +797,7 @@ export async function confirmOrder(
         : null,
     })),
     address: currentAddress,
-    ledger,
+    ledger: liveLedger,
   });
 
   if (liveReport.overallStatus !== "PASS") {

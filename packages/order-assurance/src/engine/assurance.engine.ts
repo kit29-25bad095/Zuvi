@@ -126,6 +126,7 @@ export function evaluateOrderAssurance(
     highValueThreshold: HIGH_VALUE_THRESHOLD_INR,
     hasUncertainAllergenMetadata,
     constraintSummary: {
+      ledgerVersion: input.ledger.ledgerVersion ?? 1,
       diet: input.ledger.diet,
       jainRequired: input.ledger.jainRequired,
       declaredAllergens: input.ledger.declaredAllergens,

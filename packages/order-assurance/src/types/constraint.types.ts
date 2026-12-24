@@ -35,6 +35,7 @@ export interface ConstraintConflict {
 
 export interface ConstraintLedger {
   version: 1;
+  ledgerVersion?: number;
   userId: string;
   diet: DietType;
   dietSource: ConstraintSource;
@@ -74,6 +75,8 @@ export interface ConstraintMergeInput {
     value: string;
     priority?: ConstraintPriority;
   }>;
+  removeRestrictionIds?: string[];
+  clearConflicts?: boolean;
   source?: ConstraintSource;
   /**
    * Must be explicitly true when a request attempts to relax a safety-critical
