@@ -10,6 +10,7 @@ export {
   ilike,
   inArray,
   lte,
+  ne,
   or,
   sql,
 } from "drizzle-orm";
