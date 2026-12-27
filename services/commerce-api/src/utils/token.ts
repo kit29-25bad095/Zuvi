@@ -1,4 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { resolveNodeEnv, validateAuthTokenSecret } from "../config/security.js";
 
 export const DEFAULT_TOKEN_TTL_SECONDS = 24 * 60 * 60; // 24 hours
 
@@ -24,20 +25,10 @@ let ephemeralDevSecret: string | null = null;
 function getTokenSecret(): string {
   const configured =
     process.env.AUTH_TOKEN_SECRET?.trim() || process.env.JWT_SECRET?.trim();
+  const status = validateAuthTokenSecret(resolveNodeEnv(), configured);
 
-  if (configured) {
-    if (process.env.NODE_ENV === "production" && configured.length < 32) {
-      throw new Error(
-        "AUTH_TOKEN_SECRET must be at least 32 characters in production.",
-      );
-    }
+  if (status.configured && configured) {
     return configured;
-  }
-
-  if (process.env.NODE_ENV === "production") {
-    throw new Error(
-      "AUTH_TOKEN_SECRET is required in production.",
-    );
   }
 
   if (!ephemeralDevSecret) {

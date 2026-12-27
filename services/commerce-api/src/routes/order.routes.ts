@@ -1,6 +1,7 @@
 import { Router, type Response } from "express";
 import { z } from "zod";
 import { requireAuth } from "../middleware/auth.middleware.js";
+import { createRateLimiter } from "../middleware/rate-limit.middleware.js";
 import {
   confirmOrder,
   createOrderPreview,
@@ -20,6 +21,21 @@ import { AppError } from "../utils/errors.js";
 const router = Router();
 
 router.use(requireAuth);
+
+const orderMutationRateLimiter = createRateLimiter({
+  name: "order-mutations",
+  windowMs: 60_000,
+  maxRequests: 30,
+});
+
+router.use((req, res, next) => {
+  const method = req.method.toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+    next();
+    return;
+  }
+  orderMutationRateLimiter(req, res, next);
+});
 
 const orderStatusFilterSchema = z
   .string()

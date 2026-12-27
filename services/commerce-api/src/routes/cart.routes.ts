@@ -1,6 +1,7 @@
 import { Router, type Response } from "express";
 import { z } from "zod";
 import { requireAuth } from "../middleware/auth.middleware.js";
+import { createRateLimiter } from "../middleware/rate-limit.middleware.js";
 import {
   addItemToCart,
   clearActiveCart,
@@ -14,6 +15,21 @@ import { AppError } from "../utils/errors.js";
 const router = Router();
 
 router.use(requireAuth);
+
+const cartMutationRateLimiter = createRateLimiter({
+  name: "cart-mutations",
+  windowMs: 60_000,
+  maxRequests: 60,
+});
+
+router.use((req, res, next) => {
+  const method = req.method.toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+    next();
+    return;
+  }
+  cartMutationRateLimiter(req, res, next);
+});
 
 const quantitySchema = z
   .number({ message: "quantity must be a positive integer" })

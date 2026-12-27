@@ -2,6 +2,10 @@ import { Router } from "express";
 import { z } from "zod";
 import { requireAuth } from "../middleware/auth.middleware.js";
 import {
+  createRateLimiter,
+  getSafeClientIp,
+} from "../middleware/rate-limit.middleware.js";
+import {
   getAuthenticatedAccount,
   loginUser,
   signupUser,
@@ -9,6 +13,13 @@ import {
 import { AppError } from "../utils/errors.js";
 
 const router = Router();
+
+const authRateLimiter = createRateLimiter({
+  name: "auth",
+  windowMs: 60_000,
+  maxRequests: 30,
+  keyGenerator: (req) => `ip:${getSafeClientIp(req)}`,
+});
 
 export const dietSchema = z
   .string()
@@ -55,7 +66,7 @@ const loginSchema = z
   })
   .strict();
 
-router.post("/signup", async (req, res) => {
+router.post("/signup", authRateLimiter, async (req, res) => {
   const parsed = signupSchema.safeParse(req.body);
 
   if (!parsed.success) {
@@ -100,7 +111,7 @@ router.post("/signup", async (req, res) => {
   }
 });
 
-router.post("/login", async (req, res) => {
+router.post("/login", authRateLimiter, async (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
 
   if (!parsed.success) {

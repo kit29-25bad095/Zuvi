@@ -1,6 +1,11 @@
 import "./config/env.js";
 import express, { type NextFunction, type Request, type Response } from "express";
-import cors from "cors";
+import {
+  createEvalEndpointGuard,
+  createStrictCorsMiddleware,
+  loadCommerceSecurityConfig,
+  securityHeadersMiddleware,
+} from "./config/security.js";
 import restaurantRoutes from "./routes/restaurant.routes.js";
 import menuRoutes from "./routes/menu.routes.js";
 import dishRoutes from "./routes/dish.routes.js";
@@ -13,11 +18,15 @@ import orderRoutes from "./routes/order.routes.js";
 import assuranceRoutes from "./routes/assurance.routes.js";
 import constraintLedgerRoutes from "./routes/constraint-ledger.routes.js";
 
+const securityConfig = loadCommerceSecurityConfig();
 const app = express();
 const PORT = Number(process.env.PORT) || 4000;
 
-app.use(cors());
-app.use(express.json());
+app.disable("x-powered-by");
+app.set("trust proxy", securityConfig.trustProxy);
+app.use(securityHeadersMiddleware);
+app.use(createStrictCorsMiddleware(securityConfig.allowedOrigins));
+app.use(express.json({ limit: "1mb" }));
 
 // Health check
 app.get("/health", (_req, res) => {
@@ -28,9 +37,9 @@ app.get("/health", (_req, res) => {
   });
 });
 
-// Authentication & evaluation routes
+// Authentication & restricted evaluation routes
 app.use("/api/auth", authRoutes);
-app.use("/api/eval", evalRoutes);
+app.use("/api/eval", createEvalEndpointGuard(securityConfig), evalRoutes);
 
 // Protected user profile, address, cart & order routes
 app.use("/api/profile", profileRoutes);
