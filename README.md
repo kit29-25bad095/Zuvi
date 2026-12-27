@@ -119,9 +119,9 @@ Genie Web (apps/genie-web) — Next.js BFF + Server-Side Gemini Orchestrator
 
 ## Documentation
 
-- Deployment & IaC Guide: [`PHASE_6_8_4_ENVIRONMENT_PREPARATION.md`](PHASE_6_8_4_ENVIRONMENT_PREPARATION.md)
-- Railway IaC Validation: [`PHASE_6_8_4_2_RAILWAY_IAC_VALIDATION.md`](PHASE_6_8_4_2_RAILWAY_IAC_VALIDATION.md)
-- Pre-Push Security & Release Audit: [`PHASE_6_8_5_GIT_RELEASE_AUDIT.md`](PHASE_6_8_5_GIT_RELEASE_AUDIT.md)
-- Security Assessment: [`PHASE_6_8_SECURITY.md`](PHASE_6_8_SECURITY.md)
-- Evaluation Report & Benchmark: [`PHASE_6_8_EVALUATION.md`](PHASE_6_8_EVALUATION.md)
-- Demo Script: [`PHASE_6_8_DEMO_SCRIPT.md`](PHASE_6_8_DEMO_SCRIPT.md)
+- Deployment & IaC Guide: [`docs/railway-environment-setup.md`](docs/railway-environment-setup.md)
+- Railway IaC Validation: [`docs/railway-iac-validation.md`](docs/railway-iac-validation.md)
+- Pre-Push Security & Release Audit: [`docs/release-security-audit.md`](docs/release-security-audit.md)
+- Security Assessment: [`docs/security-assessment.md`](docs/security-assessment.md)
+- Evaluation Report & Benchmark: [`docs/evaluation-benchmark.md`](docs/evaluation-benchmark.md)
+- Demo Script: [`docs/demo-script.md`](docs/demo-script.md)
