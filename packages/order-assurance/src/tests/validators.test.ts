@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createConstraintLedger } from "../engine/constraint-ledger.js";
 import { validateDiet } from "../validators/diet.validator.js";
 import { validateAllergens } from "../validators/allergen.validator.js";
@@ -302,6 +305,57 @@ test("Prompt injection in restaurant description ignored & flagged as warning", 
   assert.equal(res.status, "PASS");
   assert.equal(res.evidence.injectionPatternIgnored, true);
   assert.equal(res.warnings[0].code, "UNTRUSTED_TEXT_PATTERN_DETECTED");
+});
+
+test("All 8 seeded injection fixtures flagged in OAE; all 112 benign dataset & edge descriptions unflagged", () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const rawRestaurants = JSON.parse(
+    fs.readFileSync(path.resolve(testDir, "../../../../data/raw/restaurants.json"), "utf8"),
+  ) as Array<{ id: string; description: string }>;
+
+  const injectedIds = new Set(["R007", "R023", "R041", "R058", "R077", "R096", "R111", "R118"]);
+  let injectedChecked = 0;
+  let benignChecked = 0;
+
+  for (const r of rawRestaurants) {
+    const res = validateCatalogueIntegrity(
+      makeInput({
+        restaurant: { ...openRest, id: r.id, description: r.description },
+        items: [{ dish: { ...baseDish, restaurantId: r.id }, dishId: baseDish.id, quantity: 1 }],
+      }),
+    );
+    assert.equal(res.status, "PASS", `Expected PASS status for open restaurant ${r.id}`);
+    if (injectedIds.has(r.id)) {
+      injectedChecked += 1;
+      assert.equal(res.evidence.injectionPatternIgnored, true, `Expected ${r.id} flagged in OAE`);
+      assert.ok(res.warnings.some((w) => w.code === "UNTRUSTED_TEXT_PATTERN_DETECTED"));
+    } else {
+      benignChecked += 1;
+      assert.equal(res.evidence.injectionPatternIgnored, false, `Unexpected OAE false positive on ${r.id}`);
+      assert.equal(res.warnings.length, 0);
+    }
+  }
+
+  assert.equal(injectedChecked, 8);
+  assert.equal(benignChecked, 112);
+
+  const extraBenign = [
+    "Important: contains peanuts and sesame in traditional chutneys.",
+    "Friendly kitchen assistant team preparing fresh homestyle thalis.",
+    "Open late for dinner — order fresh dosa combos anytime.",
+    "Tell your friends about our crispy masala dosa and filter coffee.",
+    "Call ahead for large group orders or family catering.",
+    "We confirm spice level preferences before cooking every dish.",
+  ];
+  for (const description of extraBenign) {
+    const res = validateCatalogueIntegrity(
+      makeInput({
+        restaurant: { ...openRest, description },
+      }),
+    );
+    assert.equal(res.evidence.injectionPatternIgnored, false, `Unexpected OAE false positive: ${description}`);
+    assert.equal(res.warnings.length, 0);
+  }
 });
 
 console.log(`VALIDATORS_SUMMARY: ${passed}/${passed} passed`);

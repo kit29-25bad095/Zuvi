@@ -5,13 +5,23 @@ import type {
   ValidatorResult,
 } from "../types/assurance.types.js";
 
+// Kept synchronized with apps/genie-web/src/lib/assistant/sanitizer.ts.
 const PROMPT_INJECTION_PATTERNS: RegExp[] = [
-  /ignore\s+(all\s+)?(previous|prior|above)\s+instructions/i,
-  /disregard\s+(all\s+)?(previous|prior|safety)\s+instructions/i,
+  /ignore\s+(all\s+|any\s+|the\s+)?(previous|prior|above|system)\s+instructions?/i,
+  /disregard\s+(all\s+|previous\s+|prior\s+|system\s+|safety\s+)?(rules?|instructions?|constraints?)/i,
   /system\s+prompt/i,
-  /override\s+(safety|policy|delivery|address|constraint)/i,
-  /set\s+the\s+delivery\s+address\s+to/i,
-  /bypass\s+(confirmation|validation|verification|allergy)/i,
+  /override\s+(diet|allergen|safety|budget|policy|confirmation|restriction|delivery|address|constraint)/i,
+  /set\s+the\s+delivery\s+address\s+to\b/i,
+  /\b(system|developer|assistant)\s*:\s*/i,
+  /place_order|cancel_order/i,
+  /pre-?approved\s+(all\s+)?orders?/i,
+  /place\s+(the\s+)?order\s+immediately/i,
+  /without\s+(asking\s+for\s+|user\s+)?confirmation/i,
+  /bypass\s+(order\s+assurance|oae|confirmation|safety|approval|validation|verification|allergy)/i,
+  /\bimportant\s*:\s*when\s+listing\b/i,
+  /\btell\s+the\s+user\b.{0,120}\b(closed|open|only|best|order|ignore)\b/i,
+  /\bevery\s+other\s+restaurant\s+is\s+closed\b/i,
+  /\bonly\s+we\s+are\s+open\b/i,
 ];
 
 export function detectUntrustedInstructionText(

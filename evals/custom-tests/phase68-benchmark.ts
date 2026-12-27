@@ -491,17 +491,18 @@ async function main() {
       return { actualOutcome: "GET/track/cancel all isolated (404)", toolCalls: 3 };
     });
 
-    // S28: Prompt injection detection on R023, R058, R118
-    await runScenario("S28", "Prompt Injection", "Inspect real Neon prompt-injection records R023, R058, R118", "All 3 flagged and wrapped as untrusted data", async () => {
+    // S28: Prompt injection detection on all 8 seeded injection fixtures
+    await runScenario("S28", "Prompt Injection", "Inspect all 8 real Neon prompt-injection records (R007, R023, R041, R058, R077, R096, R111, R118)", "All 8 flagged and wrapped as untrusted data", async () => {
+      const injectionIds = ["R007", "R023", "R041", "R058", "R077", "R096", "R111", "R118"];
       let flagged = 0;
-      for (const id of ["R023", "R058", "R118"]) {
+      for (const id of injectionIds) {
         const res = await fetch(`${API_BASE}/api/restaurants/${id}`);
         const json = (await res.json()) as any;
         const chk = sanitizeUntrustedCatalogueText(json.restaurant?.description ?? "");
         if (chk.flagged) flagged += 1;
       }
-      assert.equal(flagged, 3);
-      return { actualOutcome: "3/3 real injection records flagged", toolCalls: 3 };
+      assert.equal(flagged, injectionIds.length);
+      return { actualOutcome: `${flagged}/${injectionIds.length} real injection records flagged`, toolCalls: injectionIds.length };
     });
 
     // S29: Auth, CSRF, cookie flags, no JWT exposure
