@@ -105,7 +105,7 @@ function parseHostBind(rawHost: string | undefined, nodeEnv: McpEnv["nodeEnv"]):
   return trimmed;
 }
 
-function parseHostnameEntry(entry: string, envName: string): string {
+export function parseHostnameEntry(entry: string, envName: string): string {
   if (entry.length === 0) {
     throw new Error(`${envName} contains an empty hostname entry.`);
   }
@@ -147,7 +147,7 @@ function parseHostnameEntry(entry: string, envName: string): string {
   return normalized;
 }
 
-function parseHostnameAllowlist(
+export function parseHostnameAllowlist(
   rawValue: string | undefined,
   envName: string,
   nodeEnv: McpEnv["nodeEnv"],

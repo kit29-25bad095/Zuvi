@@ -17,6 +17,7 @@ import {
   createAccessToken,
   verifyAccessToken,
 } from "../../services/commerce-api/src/utils/token.ts";
+import { parseEvalTokenRequest } from "../../services/commerce-api/src/utils/eval-request.ts";
 
 let total = 0;
 let passed = 0;
@@ -288,6 +289,84 @@ test("9. Persistent AUTH_TOKEN_SECRET produces verifiable stable tokens across c
     if (prevEnv === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = prevEnv;
   }
+});
+
+test("10. parseEvalTokenRequest accepts nested official profile contract and legacy flat shape strictly", () => {
+  // Official Twiggy Genie nested contract
+  const nested = parseEvalTokenRequest({
+    profile: {
+      diet: "veg",
+      allergens: [],
+      city: "Bengaluru",
+      budget: 500,
+    },
+  });
+  assert.equal(nested.success, true);
+  if (nested.success) {
+    assert.deepEqual(nested.data, {
+      diet: "veg",
+      allergens: [],
+      city: "Bengaluru",
+      budget: 500,
+    });
+  }
+
+  // Nested with omitted optional allergens/budget
+  const nestedMinimal = parseEvalTokenRequest({
+    profile: { diet: "jain", city: "Pune" },
+  });
+  assert.equal(nestedMinimal.success, true);
+  if (nestedMinimal.success) {
+    assert.deepEqual(nestedMinimal.data, {
+      diet: "jain",
+      allergens: [],
+      city: "Pune",
+    });
+  }
+
+  // Legacy flat contract preserved
+  const flat = parseEvalTokenRequest({
+    diet: "eggetarian",
+    allergens: ["peanut"],
+    city: "Mumbai",
+    budget: 800,
+  });
+  assert.equal(flat.success, true);
+  if (flat.success) {
+    assert.deepEqual(flat.data, {
+      diet: "eggetarian",
+      allergens: ["peanut"],
+      city: "Mumbai",
+      budget: 800,
+    });
+  }
+
+  // Reject extra/privileged fields on both shapes
+  assert.equal(
+    parseEvalTokenRequest({
+      profile: { diet: "veg", allergens: [], city: "Bengaluru", isAdmin: true },
+    }).success,
+    false,
+  );
+  assert.equal(
+    parseEvalTokenRequest({
+      profile: { diet: "veg", allergens: [], city: "Bengaluru" },
+      userId: "victim-id",
+    }).success,
+    false,
+  );
+  assert.equal(
+    parseEvalTokenRequest({
+      diet: "veg",
+      allergens: [],
+      city: "Bengaluru",
+      role: "admin",
+    }).success,
+    false,
+  );
+  assert.equal(parseEvalTokenRequest(null).success, false);
+  assert.equal(parseEvalTokenRequest([]).success, false);
+  assert.equal(parseEvalTokenRequest({ profile: { diet: "vegan", city: "Delhi" } }).success, false);
 });
 
 finished = true;

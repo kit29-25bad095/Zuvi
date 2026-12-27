@@ -17,8 +17,10 @@ import {
  *   3. Run `railway config plan` and inspect the full remote diff BEFORE `railway config apply`.
  *   4. Set preserved secrets (`DATABASE_URL`, `AUTH_TOKEN_SECRET`, `GEMINI_API_KEY`)
  *      in the Railway dashboard — never commit real secret values here.
- *   5. Generate a public HTTPS domain on `genie-web` ONLY; keep `commerce-api`
- *      and `mcp-server` private on Railway's WireGuard internal network.
+ *   5. Generate public HTTPS domains on `genie-web` and `mcp-server` (for remote
+ *      MCP clients such as MCP Inspector; bearer authentication remains mandatory
+ *      for every user-scoped tool). Keep `commerce-api` strictly private on
+ *      Railway's WireGuard internal network.
  *
  * Single-instance note:
  *   All three services stay at `replicas: 1` because Genie Web's assistant
@@ -71,7 +73,9 @@ export default defineRailway((ctx) => {
     },
   });
 
-  // Private service: Stateless Streamable HTTP MCP Server (no public domain required)
+  // Public remote Streamable HTTP MCP Server (keep commerce-api private).
+  // Generate a public HTTPS domain on `mcp-server` in Railway dashboard so
+  // `${{RAILWAY_PUBLIC_DOMAIN}}` resolves cleanly in MCP_ALLOWED_HOSTS.
   const mcpServer = service("mcp-server", {
     source: github("kit29-25bad095/Zuvi", {
       branch: "main",
@@ -102,7 +106,10 @@ export default defineRailway((ctx) => {
       // MCP_HOST intentionally unset in production so Node binds all interfaces (IPv4/IPv6 private mesh).
       COMMERCE_API_URL: `http://${commerceApi.env.RAILWAY_PRIVATE_DOMAIN}:${commerceApi.env.PORT}`,
       // Plain hostnames only (no schemes, ports, paths, or wildcards).
-      MCP_ALLOWED_HOSTS: "${{RAILWAY_PRIVATE_DOMAIN}}",
+      // Allows internal genie-web calls and remote Streamable HTTP MCP clients once
+      // mcp-server has a generated public domain in Railway.
+      MCP_ALLOWED_HOSTS: "${{RAILWAY_PRIVATE_DOMAIN}},${{RAILWAY_PUBLIC_DOMAIN}}",
+      // Server-to-server MCP clients omit Origin and pass; browser clients must match an explicit hostname.
       MCP_ALLOWED_ORIGINS: "${{genie-web.RAILWAY_PRIVATE_DOMAIN}}",
     },
   });
